@@ -7,7 +7,7 @@ from typing import Any, Optional
 
 APP_TITLE = "In Falsus 社区谱面编辑器"
 APP_SUBTITLE = "《In Falsus》的社区谱面编辑器"
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 # 谱面文件格式
 CHART_FORMAT = "infalsus.chart"
