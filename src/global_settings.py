@@ -18,6 +18,7 @@ import os
 from typing import Optional
 
 from editor_settings import EditorSettings
+from settings_migrations import CURRENT_SETTINGS_VERSION, migrate_loaded_settings
 from settings_store import app_dir, read_json_object, write_json_object
 
 ENV_SETTINGS_PATH = "INFALSUS_EDITOR_SETTINGS"
@@ -33,13 +34,25 @@ def settings_path() -> str:
 
 
 def load_settings(path: Optional[str] = None) -> EditorSettings:
-    """读取全局设置；文件不存在或损坏时返回默认值（绝不抛异常）。"""
+    """读取全局设置；文件不存在或损坏时返回默认值（绝不抛异常）。
+
+    逐版本迁移由 ``settings_migrations`` 负责；发生迁移时尽量写回同一个
+    设置文件，写回失败不影响本次读取结果。
+    """
     source = path or settings_path()
-    loaded = read_json_object(source)
-    data = loaded.get("editor")
-    if not isinstance(data, dict):
-        data = {}
-    return EditorSettings.from_dict(data)
+    try:
+        loaded = read_json_object(source)
+        migration = migrate_loaded_settings(loaded)
+        settings = EditorSettings.from_dict(migration.editor)
+        if migration.should_write:
+            try:
+                save_settings(settings, source)
+            except Exception:
+                # 设置迁移写回属于尽力而为，写回失败不影响本次读取结果。
+                pass
+        return settings
+    except Exception:
+        return EditorSettings()
 
 
 def save_settings(settings: EditorSettings, path: Optional[str] = None) -> str:
@@ -51,7 +64,7 @@ def save_settings(settings: EditorSettings, path: Optional[str] = None) -> str:
     settings.normalize()
     data = {
         "format": "infalsus.settings",
-        "version": 1,
+        "version": CURRENT_SETTINGS_VERSION,
         "editor": settings.to_dict(),
     }
     write_json_object(target, data)

@@ -20,42 +20,47 @@ from .notes import (
     NOTE_SLIDE,
     Note,
     note_from_dict,
+    region_head_ids as _region_head_ids,
     sort_key,
 )
 from .lanes import LaneChangeEvent, LaneChangeMap, validate_lane_change_events
 from .speed import SpeedGroup, SpeedSegment
-from .timing import BpmSegment, TimingMap
+from .timing import TimingMap
+
+
+METADATA_DEFAULTS = {
+    "title": "未命名曲目",
+    "artist": "未知歌手",
+    "difficulty_name": "普通",
+    "difficulty_level": "1",
+    "author": "作者",
+    "audio_file": "",
+}
+METADATA_FIELDS = tuple(METADATA_DEFAULTS)
+DEFAULT_TITLE = METADATA_DEFAULTS["title"]
 
 
 @dataclass
 class Metadata:
-    title: str = "未命名曲目"
-    artist: str = "未知歌手"
-    difficulty_name: str = "普通"
-    difficulty_level: str = "1"
-    author: str = "作者"
-    audio_file: str = ""
+    title: str = METADATA_DEFAULTS["title"]
+    artist: str = METADATA_DEFAULTS["artist"]
+    difficulty_name: str = METADATA_DEFAULTS["difficulty_name"]
+    difficulty_level: str = METADATA_DEFAULTS["difficulty_level"]
+    author: str = METADATA_DEFAULTS["author"]
+    audio_file: str = METADATA_DEFAULTS["audio_file"]
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
-            "title": self.title,
-            "artist": self.artist,
-            "difficulty_name": self.difficulty_name,
-            "difficulty_level": self.difficulty_level,
-            "author": self.author,
-            "audio_file": self.audio_file,
-        }
+        return {field: getattr(self, field) for field in METADATA_FIELDS}
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any] | None) -> "Metadata":
         data = data if isinstance(data, dict) else {}
+        defaults = cls()
         return cls(
-            title=str(data.get("title", "未命名曲目")),
-            artist=str(data.get("artist", "未知歌手")),
-            difficulty_name=str(data.get("difficulty_name", "普通")),
-            difficulty_level=str(data.get("difficulty_level", "1")),
-            author=str(data.get("author", "作者")),
-            audio_file=str(data.get("audio_file", "")),
+            **{
+                field: str(data.get(field, getattr(defaults, field)))
+                for field in METADATA_FIELDS
+            }
         )
 
 
@@ -110,7 +115,7 @@ class Chart:
         settings: Optional[EditorSettings] = None,
     ) -> None:
         self.metadata = metadata or Metadata()
-        self.timing = timing or TimingMap([BpmSegment(0.0, config.DEFAULT_BPM, config.DEFAULT_BEATS_PER_BAR)])
+        self.timing = timing or TimingMap()
         # Editor state is owned by EditorApp.editor_settings; this attribute
         # can reference the same object for callers that use Chart directly.
         self.settings = settings or EditorSettings()
@@ -138,16 +143,13 @@ class Chart:
         self._id_index: Optional[Dict[str, Note]] = None
         self._used_ids: Optional[set] = None
         self._group_index: Optional[Dict[int, SpeedGroup]] = None
+        # 空域与禁区的组归属各自派生：只随物件 / 时间改动版本重建，不参与序列化。
+        self._region_group_heads: Dict[str, frozenset[str]] = {}
+        self._region_group_revision = -1
 
     # ------------------------------------------------------------------ 物件
     def all_notes(self) -> List[Note]:
         return [*self.lane_notes, *self.mouse_notes]
-
-    def lane_notes_sorted(self) -> List[LaneNote]:
-        return [n for n in self.sorted_notes() if isinstance(n, LaneNote)]
-
-    def mouse_notes_sorted(self) -> List[MouseNote]:
-        return [n for n in self.sorted_notes() if isinstance(n, MouseNote)]
 
     def sorted_notes(self) -> List[Note]:
         """按 (判定时刻, 结束时刻, id) 排序的物件列表（带缓存）。
@@ -290,33 +292,67 @@ class Chart:
     def next_group_id(self) -> int:
         return max((g.id for g in self.speed_groups), default=config.DEFAULT_GROUP_ID) + 1
 
-    def group_of_note(self, note: Note) -> SpeedGroup:
-        return self.group_by_id(note.group)
+    def renumber_speed_groups(self) -> Dict[int, int]:
+        """按现有编号顺序把速度组重排为 0..n-1，并同步物件的组归属。
+
+        默认组保持编号 0 并排在最前。返回旧编号到新编号的映射；重复旧编号不在
+        正常谱面状态中出现，重排后以组内 ``note_ids`` 为准修复物件归属。
+        """
+
+        groups = list(self.speed_groups)
+        default_group = next(
+            (group for group in groups if group.id == config.DEFAULT_GROUP_ID), None
+        )
+        ordered = []
+        if default_group is not None:
+            ordered.append(default_group)
+        ordered.extend(
+            sorted(
+                (group for group in groups if group is not default_group),
+                key=lambda group: group.id,
+            )
+        )
+        mapping: Dict[int, int] = {}
+        for new_id, group in enumerate(ordered):
+            old_id = group.id
+            mapping.setdefault(old_id, new_id)
+            group.id = new_id
+        self.speed_groups = ordered
+        self._group_index = None
+        self._repair_groups()
+        self.invalidate_order()
+        return mapping
 
     def assign_group(self, note_ids: Iterable[str], gid: int) -> None:
         ids = [str(i) for i in note_ids]
         idset = set(ids)
         target = self.group_by_id(gid)
+        changed = False
         for note in self.all_notes():
-            if note.id in idset:
+            if note.id in idset and note.group != target.id:
                 note.group = target.id
+                changed = True
         for group in self.speed_groups:
             if group.id == target.id:
-                group.add_notes(ids)
+                changed = group.add_notes(ids) or changed
             else:
-                group.remove_notes(ids)
+                changed = group.remove_notes(ids) or changed
+        if changed:
+            self.invalidate_order()
 
     def add_group(self, name: str, segments: Sequence[SpeedSegment] | None = None) -> SpeedGroup:
-        group = SpeedGroup(self.next_group_id(), name, segments or [SpeedSegment(0.0, 1.0)], [])
+        group = SpeedGroup(self.next_group_id(), name, segments, [])
         self.speed_groups.append(group)
         if self._group_index is not None:
             self._group_index[group.id] = group
+        self.invalidate_order()
         return group
 
     def replace_speed_groups(self, groups: Iterable[SpeedGroup]) -> None:
         """整体替换速度组列表（读档 / 撤销恢复用）并重建组索引。"""
         self.speed_groups = sorted(groups, key=lambda g: g.id)
         self._group_index = None
+        self.invalidate_order()
 
     def delete_group(self, gid: int) -> bool:
         """删除速度组并把组内物件放回默认组（默认组不可删除）。"""
@@ -327,8 +363,8 @@ class Chart:
             return False
         self.assign_group(list(group.note_ids), config.DEFAULT_GROUP_ID)
         self.speed_groups = [g for g in self.speed_groups if g.id != group.id]
-        if self._group_index is not None:
-            self._group_index.pop(group.id, None)
+        self._group_index = None
+        self.renumber_speed_groups()
         return True
 
     # ------------------------------------------------------------------ 统计
@@ -355,6 +391,30 @@ class Chart:
             self._beat_bounds_for = self.timing
             self._beat_bounds_key = key
         return self._beat_bounds
+
+    def region_group_head_ids(self, kind: str) -> frozenset[str]:
+        """返回指定区域种类的组头 id（空域与禁区只在各自集合内比较）。"""
+        if kind not in (NOTE_REGION, NOTE_FORBIDDEN):
+            raise ValueError(f"unsupported region kind: {kind!r}")
+        if self._region_group_revision != self.revision:
+            self._region_group_heads.clear()
+            self._region_group_revision = self.revision
+        heads = self._region_group_heads.get(kind)
+        if heads is None:
+            regions = (
+                note for note in self.sorted_notes() if note.kind == kind
+            )
+            heads = _region_head_ids(regions)
+            self._region_group_heads[kind] = heads
+        return heads
+
+    def region_head_ids(self) -> frozenset[str]:
+        """返回当前组头空域的 id 集合（缓存在当前物件版本上，按需计算）。"""
+        return self.region_group_head_ids(NOTE_REGION)
+
+    def forbidden_region_head_ids(self) -> frozenset[str]:
+        """返回当前组头禁区的 id 集合，与空域归属互不影响。"""
+        return self.region_group_head_ids(NOTE_FORBIDDEN)
 
     def note_counts(self) -> Dict[str, int]:
         if self._note_counts is None:

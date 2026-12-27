@@ -1,0 +1,30 @@
+{
+  "manifest_version": 1,
+  "api_version": 1,
+  "id": "region_to_slides",
+  "name": "空域转滑键",
+  "version": "1.0.0",
+  "author": "In Verus Editor",
+  "entry": "main.py",
+  "functions": [
+    {
+      "id": "convert",
+      "label": "将所选空域转为滑键…",
+      "handler": "convert_regions_to_slides",
+      "selection": { "min": 1 },
+      "params": [
+        {
+          "name": "direction",
+          "label": "滑键方向",
+          "type": "choice",
+          "options": [
+            { "value": "left", "label": "左起交替" },
+            { "value": "right", "label": "右起交替" },
+            { "value": "auto", "label": "自动" }
+          ],
+          "default": "auto"
+        }
+      ]
+    }
+  ]
+}

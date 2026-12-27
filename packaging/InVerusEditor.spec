@@ -9,13 +9,11 @@ a = Analysis(
     [str(project_root / "run_editor.py")],
     pathex=[str(project_root / "src")],
     binaries=[],
-    datas=[
-        (str(project_root / "assets"), "assets"),
-    ],
-    hiddenimports=[],
+    datas=[(str(project_root / "assets" / "notes"), "assets/notes")],
+    hiddenimports=["plugin_system.worker"],
     hookspath=[],
     hooksconfig={},
-    runtime_hooks=[str(project_root / "packaging" / "rthook_tcl9.py")],
+    runtime_hooks=[],
     # pygame 会可选导入 OpenGL.GL，但编辑器并未使用 OpenGL。
     excludes=[
         "OpenGL",

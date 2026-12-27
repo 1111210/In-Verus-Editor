@@ -5,7 +5,6 @@
 
     python run_editor.py                  # 空白谱面（默认最大化，F10 还原 / F11 全屏）
     python run_editor.py charts/demo/demo.json
-    python run_editor.py charts/demo/demo.json --demo      # 叠加演示模式
     python run_editor.py charts/demo/demo.json --windowed  # 普通窗口
     python run_editor.py charts/demo/demo.json --fullscreen # 无边框全屏
     python run_editor.py --make-demo      # 只生成示例谱面
@@ -30,6 +29,10 @@ def _bootstrap() -> None:
 
 def main() -> int:
     _bootstrap()
+    if len(sys.argv) > 1 and sys.argv[1] == "--plugin-worker":
+        from plugin_system.worker import main as worker_main
+
+        return worker_main(sys.argv[2:])
     from app import main as app_main
 
     return app_main()

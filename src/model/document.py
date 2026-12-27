@@ -1,15 +1,16 @@
 """文档：谱面 + 选择状态 + 剪贴板 + 撤销/重做（差量记录式）。
 
 撤销机制：
-撤销栈按差量记录：每条命令提交一条 UndoRecord（记录“怎么撤销、怎么重做”），
-只保存被改动的那些数据（通常是几个物件的字典，或者某个轻量结构的改动前值），
-避免 O(物件数) 的全量快照。
+元数据修改与物件修改共用一条撤销 / 重做栈。每条命令提交一条 UndoRecord，
+记录“怎么撤销、怎么重做”；一条记录可以只改元数据、只改物件，或同时包含两者。
+记录只保存被改动的数据，避免 O(物件数) 的全量快照。
 
 * 放置 / 粘贴 → 撤销 = 删除这些新 id；重做 = 用保存的数据重建；
 * 删除 → 撤销 = 把被删物件的数据写回来；重做 = 再删一次；
 * 剪切 → 先复制到剪贴板再删除（复用“删除”的记录：撤销恢复物件与选择，重做再删一次）；
 * 镜像 / 编辑物件 / 改速度组归属 → 记录这些物件的“改动前 / 改动后”数据并互相替换；
-* 元数据 / BPM 与偏移 / 轨道数改变 / 速度组面板 → 只记录这些轻量结构的改动前值。
+* 元数据 / BPM 与偏移 / 轨道数改变 / 速度组面板 → 只记录这些轻量结构的改动前值；
+* 同时修改元数据与物件 → 由 ``apply_combined`` 合并为一条撤销记录。
 
 与谱面无关的视图 / 其他设置（缩放、网格、延迟、音量、节拍音、侧轨高亮、
 显示更早的物件……）不进撤销栈，也不标记谱面已修改：它们保存在全局 settings.json，
@@ -26,13 +27,17 @@ import os
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-from .chart import Chart
+from .chart import Chart, DEFAULT_TITLE
 from .notes import (
     LaneNote,
     Note,
     clip_head,
     note_from_dict,
 )
+
+
+CHANGE_METADATA = "metadata"
+CHANGE_NOTES = "notes"
 
 
 @dataclass
@@ -45,6 +50,38 @@ class UndoRecord:
     selection_before: Tuple[str, ...] = ()
     selection_after: Tuple[str, ...] = ()
     size: int = 1          # 估算影响到的物件数量（诊断用）
+    # 这一条记录涉及的部分：metadata、notes，或两者都有
+    kinds: Tuple[str, ...] = ()
+
+
+def _combine_undo_records(
+    label: str,
+    records: Sequence[UndoRecord],
+    selection_before: Iterable[str],
+    selection_after: Iterable[str],
+) -> UndoRecord:
+    """把同一次操作的几段撤销记录合成一条，撤销逆序、重做正序执行。"""
+
+    parts = tuple(records)
+    kinds = tuple(dict.fromkeys(kind for record in parts for kind in record.kinds))
+
+    def undo() -> None:
+        for record in reversed(parts):
+            record.undo()
+
+    def redo() -> None:
+        for record in parts:
+            record.redo()
+
+    return UndoRecord(
+        label=label,
+        undo=undo,
+        redo=redo,
+        selection_before=tuple(sorted(selection_before)),
+        selection_after=tuple(sorted(selection_after)),
+        size=sum(record.size for record in parts),
+        kinds=kinds,
+    )
 
 
 class Document:
@@ -65,7 +102,7 @@ class Document:
     # ------------------------------------------------------------------ 文件
     @property
     def title(self) -> str:
-        name = self.chart.metadata.title or "未命名曲目"
+        name = self.chart.metadata.title or DEFAULT_TITLE
         if not self.path:
             return f"{name} *"
         base = os.path.basename(self.path)
@@ -170,6 +207,24 @@ class Document:
         self.chart._repair_groups()
         self.chart.invalidate_order()
 
+    def _light_record(
+        self,
+        label: str,
+        before: Tuple[Any, Any, List[Any], Any],
+        after: Tuple[Any, Any, List[Any], Any],
+        selection_before: Iterable[str],
+        selection_after: Iterable[str],
+    ) -> UndoRecord:
+        return UndoRecord(
+            label,
+            undo=lambda: self._restore_light_state(before),
+            redo=lambda: self._restore_light_state(after),
+            selection_before=tuple(sorted(selection_before)),
+            selection_after=tuple(sorted(selection_after)),
+            size=1,
+            kinds=(CHANGE_METADATA,),
+        )
+
     def apply(self, label: str, func: Callable[[], Any]) -> Any:
         """修改元数据 / BPM / 速度组等谱面数据（只记录这些结构的改动前值）。
 
@@ -181,13 +236,11 @@ class Document:
         after = self._light_state()
         if after == snapshot_before:
             return result
+        # 时序 / 速度组 / 轨道数改变会影响物件位置与形状，统一递增谱面内容版本。
+        self.chart.invalidate_order()
         selection_before = tuple(sorted(self.selection))
-        record = UndoRecord(
-            label,
-            undo=lambda: self._restore_light_state(snapshot_before),
-            redo=lambda: self._restore_light_state(after),
-            selection_before=selection_before,
-            selection_after=selection_before,
+        record = self._light_record(
+            label, snapshot_before, after, selection_before, selection_before
         )
         self.commit(record)
         return result
@@ -227,7 +280,116 @@ class Document:
             selection_before=tuple(sorted(selection_before)),
             selection_after=tuple(sorted(selection_after)),
             size=len(before_data) + len(after_data),
+            kinds=(CHANGE_NOTES,),
         )
+
+    def apply_combined(
+        self,
+        label: str,
+        *,
+        metadata_update: Optional[Callable[[], None]] = None,
+        remove_ids: Iterable[str] = (),
+        add_notes: Sequence[Note] = (),
+        select_added: bool = True,
+    ) -> List[Note]:
+        """在同一撤销步骤内修改谱面级数据并删除 / 新增物件。
+
+        ``metadata_update`` 只应修改元数据、时间轴、速度组或轨道数改变；
+        ``add_notes`` 中的 id 被忽略，由文档分配新 id。默认把新增物件并入选择。
+        没有实际差异时不提交撤销记录。返回实际新增的物件列表。
+        """
+
+        additions = list(add_notes)
+        for note in additions:
+            if not isinstance(note, Note):
+                raise TypeError("新增物件必须是 Note。")
+        addition_data = [
+            ("L" if isinstance(note, LaneNote) else "M", copy.deepcopy(note.to_dict()))
+            for note in additions
+        ]
+
+        remove_id_list: List[str] = []
+        seen_remove: Set[str] = set()
+        for raw_id in remove_ids:
+            note_id = str(raw_id)
+            if note_id not in seen_remove:
+                seen_remove.add(note_id)
+                remove_id_list.append(note_id)
+        removed_notes = [
+            note
+            for note_id in remove_id_list
+            if (note := self.chart.find(note_id)) is not None
+        ]
+        removed_ids = [note.id for note in removed_notes]
+        removed_data = [note.to_dict() for note in removed_notes]
+        selection_before = tuple(sorted(self.selection))
+        before_state = self._light_state()
+
+        metadata_changed = False
+        if metadata_update is not None:
+            try:
+                metadata_update()
+            except BaseException:
+                self._restore_light_state(copy.deepcopy(before_state))
+                raise
+            metadata_changed = self._light_state() != before_state
+
+        created: List[Note] = []
+        try:
+            if removed_ids:
+                self.chart.remove(removed_ids)
+            for prefix, data in addition_data:
+                data["id"] = self.chart.new_note_id(prefix)
+                created.append(self._insert_note_data(data))
+        except BaseException:
+            self._apply_notes_state(
+                [note.id for note in created],
+                removed_data,
+            )
+            self._restore_light_state(copy.deepcopy(before_state))
+            raise
+
+        selection_after = set(selection_before)
+        selection_after.difference_update(removed_ids)
+        if select_added:
+            selection_after.update(note.id for note in created)
+        selection_after_tuple = tuple(sorted(selection_after))
+
+        if not metadata_changed and not removed_data and not created:
+            return []
+        # 元数据更新可能同时替换时序 / 速度组 / 轨道数改变，重建几何缓存版本。
+        self.chart.invalidate_order()
+
+        if selection_after != set(selection_before):
+            self.selection = selection_after
+            self.selection_revision += 1
+        records: List[UndoRecord] = []
+        if metadata_changed:
+            # 记录完整终态：速度组的 note_ids 还包含本次新增物件的归属。
+            records.append(
+                self._light_record(
+                    label,
+                    before_state,
+                    self._light_state(),
+                    selection_before,
+                    selection_after_tuple,
+                )
+            )
+        if removed_data or created:
+            records.append(
+                self._notes_record(
+                    label,
+                    removed_data,
+                    [note.to_dict() for note in created],
+                    selection_before,
+                    selection_after_tuple,
+                )
+            )
+        record = _combine_undo_records(
+            label, records, selection_before, selection_after_tuple
+        )
+        self.commit(record)
+        return created
 
     # ------------------------------------------------------------------ 选择
     def select_only(self, note_ids: Iterable[str]) -> None:
@@ -370,12 +532,3 @@ class Document:
             self._notes_record(label, before, after, self.selection, self.selection)
         )
         return len(ids)
-
-    # ------------------------------------------------------------------ 诊断
-    @property
-    def undo_depth(self) -> int:
-        return len(self._undo)
-
-    def undo_records_size(self) -> int:
-        """撤销栈里累计记录的物件条目数（内存诊断用）。"""
-        return sum(record.size for record in self._undo)

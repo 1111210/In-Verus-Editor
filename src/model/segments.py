@@ -7,6 +7,7 @@ BPM 列表（timing.py）与流速列表（speed.py）是同一种数据：
 
 from __future__ import annotations
 
+import bisect
 from typing import Callable, Iterable, List, Protocol, Sequence, TypeVar
 
 INF = float("inf")
@@ -68,3 +69,31 @@ def segment_end(segments: Sequence[Segment], index: int) -> float:
     if 0 <= index < len(segments) - 1:
         return segments[index + 1].start_beat
     return INF
+
+
+def segment_index_for_starts(
+    starts: Sequence[float], beat: float, eps: float = 1e-12
+) -> int:
+    """在预计算的段起点中定位 beat 所在段；越界时夹到首尾段。"""
+    index = bisect.bisect_right(starts, float(beat) + eps) - 1
+    if index < 0:
+        return 0
+    if index >= len(starts):
+        return len(starts) - 1
+    return index
+
+
+def segment_starts_between(
+    starts: Sequence[float], start_beat: float, end_beat: float
+) -> List[float]:
+    """返回 (start_beat, end_beat) 内的段起点，不含端点。"""
+    if end_beat <= start_beat:
+        return []
+    first = bisect.bisect_right(starts, float(start_beat))
+    out: List[float] = []
+    for index in range(first, len(starts)):
+        value = starts[index]
+        if value >= end_beat:
+            break
+        out.append(value)
+    return out

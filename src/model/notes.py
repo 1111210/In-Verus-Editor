@@ -13,9 +13,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import Any, Dict, Tuple
+from itertools import groupby
+from typing import Any, Dict, FrozenSet, Iterable, Tuple
 
 import config
+from config import ease_value
 from .lanes import (
     format_lane_number,
     lane_span_length,
@@ -27,15 +29,40 @@ NOTE_REGION = "region"
 NOTE_FORBIDDEN = "forbidden"
 NOTE_SLIDE = "slide"
 
+# 与谱面写入时的 9 位小数拍精度一致，用于消除浮点换算造成的伪空隙。
+BEAT_KEY_SCALE = 1_000_000_000
 
-def ease_value(ease: str, progress: float) -> float:
-    """把 0..1 的进度映射到 0..1 的插值系数。"""
-    p = min(1.0, max(0.0, float(progress)))
-    if ease == config.EASE_IN:
-        return p * p
-    if ease == config.EASE_OUT:
-        return 1.0 - (1.0 - p) * (1.0 - p)
-    return p
+
+def beat_key(beat: float) -> int:
+    """拍位置的比较键：按 9 位小数拍取整为整数。"""
+    return int(round(float(beat) * BEAT_KEY_SCALE))
+
+
+def beat_from_key(value: int) -> float:
+    """将 ``beat_key`` 生成的整数键还原为拍位置。"""
+    return value / float(BEAT_KEY_SCALE)
+
+
+def region_head_ids(regions_sorted: Iterable["MouseRegion"]) -> FrozenSet[str]:
+    """返回同一类区域中组头区域的 id 集合。
+
+    输入只包含空域或只包含禁区，并已按开始拍升序排列；两类区域不得混入
+    同一批。更早开始的区域中，最大结束时刻尚未达到当前开始时刻时，当前
+    同一开始时刻的全部区域都是组头；否则它们都是组间。相同开始时刻不
+    互相使对方变成组间。
+    """
+    heads = set()
+    max_end_before: int | None = None
+    for start, group_iter in groupby(
+        regions_sorted, key=lambda region: beat_key(region.beat_start)
+    ):
+        group = list(group_iter)
+        if max_end_before is None or max_end_before < start:
+            heads.update(region.id for region in group)
+        group_end = max(beat_key(region.beat_end) for region in group)
+        if max_end_before is None or group_end > max_end_before:
+            max_end_before = group_end
+    return frozenset(heads)
 
 
 def normalize_ease(ease: str | None) -> str:
@@ -256,11 +283,6 @@ class MouseRegion(MouseNote):
         hi = max(self.left.start, self.left.end, self.right.start, self.right.end)
         return lo, hi
 
-    def contains(self, beat: float, x: float) -> bool:
-        if beat < self.beat_start - 1e-9 or beat > self.beat_end + 1e-9:
-            return False
-        return self.left_at(beat) <= x <= self.right_at(beat)
-
     def shift(self, delta_beats: float) -> None:
         self.beat_start += delta_beats
         self.beat_end += delta_beats
@@ -365,56 +387,54 @@ class MouseSlide(MouseNote):
 
 
 # ---------------------------------------------------------------- 图层顺序
-# 渲染（编辑器画布 / 演示视图）与命中测试共用这唯一一份定义。
+# 编辑器画布渲染与命中测试共用这唯一一份定义。
 # 数值越小越先画（越靠下层），越大越靠上层：
-# 多轨长按 < 单轨长按 < 多轨单键 < 单轨单键 < 空域 / 禁区 < 滑键。
-LAYER_MULTI_HOLD = 0
-LAYER_SINGLE_HOLD = 1
-LAYER_MULTI_TAP = 2
-LAYER_SINGLE_TAP = 3
-LAYER_REGION = 4
-LAYER_SLIDE = 5
+# 长按 / 单键 < 空域 < 禁区 < 滑键。
+LAYER_LANE = 0
+LAYER_REGION = 1
+LAYER_FORBIDDEN = 2
+LAYER_SLIDE = 3
 LAYER_MAX = LAYER_SLIDE
 
 
 def layer_rank(note: Note) -> int:
     """物件所属图层（0 = 最底层，LAYER_MAX = 最顶层）。"""
     if isinstance(note, LaneNote):
-        if note.is_hold:
-            return LAYER_MULTI_HOLD if note.is_multi else LAYER_SINGLE_HOLD
-        return LAYER_MULTI_TAP if note.is_multi else LAYER_SINGLE_TAP
+        return LAYER_LANE
+    if isinstance(note, ForbiddenRegion):
+        return LAYER_FORBIDDEN
     if isinstance(note, MouseRegion):
         return LAYER_REGION
     if isinstance(note, MouseSlide):
         return LAYER_SLIDE
-    return LAYER_MULTI_HOLD
+    return LAYER_LANE
 
 
-def lane_stack_key(note: LaneNote) -> Tuple[int, int, float, float, float, str]:
+def lane_stack_key(note: LaneNote) -> Tuple[int, float, int, float, float, str]:
     """轨道物件的自下而上叠放键。
 
-    先按四大图层排序；同一图层内轨道数量更多先画（更靠下），
-    再让持续时间更长先画，使持续时间较短的物件位于上层。
+    同一图层内持续时间更长的先画（更靠下），相同时占用轨道更多的先画；
+    单键的持续时间为 0，与长按统一判断。
     """
     lane_count = lane_span_length(note.lane_start, note.lane_end)
     return (
         layer_rank(note),
-        -lane_count,
         -float(note.duration_beats),
+        -int(lane_count),
         float(note.head_beat),
         float(note.tail_beat),
         note.id,
     )
 
 
-def note_stack_key(note: Note) -> Tuple[int, int, float, float, float, str]:
+def note_stack_key(note: Note) -> Tuple[int, float, int, float, float, str]:
     """命中测试使用的上层优先排序键（反向排序）。"""
     if isinstance(note, LaneNote):
         return lane_stack_key(note)
     return (
         layer_rank(note),
-        0,
         0.0,
+        0,
         float(note.head_beat),
         float(note.tail_beat),
         note.id,

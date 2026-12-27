@@ -15,7 +15,8 @@ class EditableCommand:
     default: str
 
 
-# 顺序也是快捷键设置窗口中的显示顺序。标签和默认键只在这里维护。
+# 顺序也是快捷键设置窗口中的显示顺序；同名快捷键只触发靠上的动作。
+# 标签和默认键只在这里维护。
 EDITABLE_COMMANDS: Tuple[EditableCommand, ...] = tuple(
     EditableCommand(
         f"tool:{tool}",
@@ -33,8 +34,9 @@ EDITABLE_COMMANDS: Tuple[EditableCommand, ...] = tuple(
     EditableCommand("page_up", "向上翻页", "PageUp"),
     EditableCommand("page_down", "向下翻页", "PageDown"),
     EditableCommand("play", "播放 / 暂停", "Space"),
-    EditableCommand("nine_key", "切换 6K / 9K 模式", "`"),
-    EditableCommand("demo", "演示视图", ""),
+    EditableCommand("test_chart", "测试谱面", "F6"),
+    EditableCommand("toggle_overlay", "切换叠加视图", "F2"),
+    EditableCommand("focus_layer", "切换焦点图层", "Alt"),
     EditableCommand("maximize", "最大化 / 还原窗口", "F10"),
     EditableCommand("fullscreen", "全屏切换", "F11"),
 )
@@ -52,8 +54,8 @@ DEFAULT_SHORTCUTS: Dict[str, str] = {
 class FixedCommand:
     """不开放修改的键盘命令。
 
-    ``bindings`` 同时驱动 Tk 绑定、菜单提示和快捷键冲突检查，避免三套表
-    各写一遍。只有滚轮等画布事件使用 ``display``，不会生成 root 绑定。
+    ``bindings`` 是规范快捷键字符串，由 Qt 层转换为 QKeySequence 后交给
+    QAction；菜单提示和快捷键冲突检查使用同一份定义。
     """
 
     action_id: str
@@ -71,7 +73,7 @@ class FixedCommand:
         return self.display or (self.bindings[0] if self.bindings else "")
 
 
-# 顺序也是帮助与冲突提示中的显示顺序。
+# 顺序也是帮助与冲突提示中的显示顺序；这组显示在可配置列表之后，因此优先级更低。
 FIXED_COMMANDS: Tuple[FixedCommand, ...] = (
     FixedCommand("new", "新建谱面", ("Ctrl N",)),
     FixedCommand("open", "打开谱面", ("Ctrl O",)),
@@ -180,7 +182,9 @@ def normalize_tokens(tokens: Iterable[str]) -> Tuple[str, ...]:
 
 def normalize_shortcut(value: object) -> str:
     """把空格分隔的快捷键字符串规范化。"""
-    text = str(value or "").strip()
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
     if not text:
         return ""
     return " ".join(normalize_tokens(text.split()))
@@ -188,9 +192,12 @@ def normalize_shortcut(value: object) -> str:
 
 def normalize_shortcuts(data: Optional[Mapping[str, object]]) -> Dict[str, str]:
     result: Dict[str, str] = {}
-    source = data or {}
+    source = data if isinstance(data, Mapping) else {}
     for action_id, default in DEFAULT_SHORTCUTS.items():
-        result[action_id] = normalize_shortcut(source.get(action_id, default))
+        raw = source.get(action_id, default)
+        result[action_id] = normalize_shortcut(
+            raw if isinstance(raw, str) else default
+        )
     return result
 
 
@@ -206,10 +213,27 @@ def split_shortcut(value: object) -> Tuple[Tuple[str, ...], Optional[str]]:
     return modifiers, mains[0] if len(mains) == 1 else None
 
 
+def modifier_only_token(value: object) -> Optional[str]:
+    """单按修饰键的快捷键返回该修饰键（如 Alt）；其它情况返回 None。
+
+    这类快捷键在 Qt 里不会由 QShortcutMap 自动触发，应用层按“按下后
+    没等到其它键就松开”来识别，从而把组合键留给普通快捷键优先响应。
+    """
+    tokens = shortcut_keys(str(value or ""))
+    if len(tokens) == 1 and tokens[0] in MODIFIER_TOKENS:
+        return tokens[0]
+    return None
+
+
 def shortcut_signature(value: object) -> Optional[Tuple[Tuple[str, ...], str]]:
     """用于精确比较的 (修饰键集合, 主键)；无效配置返回 None。"""
     modifiers, main = split_shortcut(value)
-    return (modifiers, main) if main is not None else None
+    if main is not None:
+        return (modifiers, main)
+    token = modifier_only_token(value)
+    if token is not None:
+        return ((token,), "")
+    return None
 
 
 def format_modifiers(modifiers: Iterable[str]) -> str:
@@ -221,31 +245,3 @@ def format_modifiers(modifiers: Iterable[str]) -> str:
 
 def event_token(keysym: str) -> str:
     return _canonical_token(keysym)
-
-
-_TK_MODIFIERS = {"Ctrl": "Control", "Shift": "Shift", "Alt": "Alt"}
-_TK_KEYSYMS = {
-    "Esc": "Escape",
-    "Backspace": "BackSpace",
-    "Enter": "Return",
-    "PageUp": "Prior",
-    "PageDown": "Next",
-    "←": "Left",
-    "→": "Right",
-    "↑": "Up",
-    "↓": "Down",
-    "`": "grave",
-}
-
-
-def tk_binding(value: object) -> Optional[str]:
-    """把规范快捷键转换为 Tk ``bind`` 使用的事件序列。"""
-
-    modifiers, main = split_shortcut(value)
-    if main is None:
-        return None
-    if len(main) == 1 and main.isalpha() and "Shift" not in modifiers:
-        main = main.lower()
-    parts = [_TK_MODIFIERS[modifier] for modifier in modifiers]
-    parts.append(_TK_KEYSYMS.get(main, main))
-    return "<" + "-".join(parts) + ">"

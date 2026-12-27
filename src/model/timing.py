@@ -16,6 +16,7 @@ import math
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Sequence, Tuple
 
+import config
 from . import segments as seglib
 
 INF = seglib.INF
@@ -26,8 +27,15 @@ class BpmSegment:
     """一条 BPM 记录：从第 start_beat 拍开始，BPM 为 bpm，每小节 beats_per_bar 拍。"""
 
     start_beat: float = 0.0
-    bpm: float = 120.0
-    beats_per_bar: int = 4
+    bpm: float = config.DEFAULT_BPM
+    beats_per_bar: int = config.DEFAULT_BEATS_PER_BAR
+
+    def __post_init__(self) -> None:
+        if not config.is_valid_bpm(self.bpm):
+            raise ValueError(
+                f"BPM 必须是大于 {config.BPM_MIN:g} 且不超过 "
+                f"{config.BPM_MAX:g} 的有限数值：{self.bpm!r}"
+            )
 
     def to_dict(self) -> Dict[str, object]:
         return {
@@ -38,10 +46,14 @@ class BpmSegment:
 
     @classmethod
     def from_dict(cls, data: Dict[str, object]) -> "BpmSegment":
+        defaults = cls()
+        raw_bpm = data.get("bpm", defaults.bpm)
+        if isinstance(raw_bpm, bool):
+            raise ValueError(f"BPM 必须是有限数值：{raw_bpm!r}")
         return cls(
-            start_beat=float(data.get("start_beat", 0.0)),
-            bpm=float(data.get("bpm", 120.0)),
-            beats_per_bar=int(data.get("beats_per_bar", 4)),
+            start_beat=float(data.get("start_beat", defaults.start_beat)),
+            bpm=float(raw_bpm),
+            beats_per_bar=int(data.get("beats_per_bar", defaults.beats_per_bar)),
         )
 
 
@@ -99,12 +111,7 @@ class TimingMap:
 
     def _index_at(self, beat: float) -> int:
         """beat 落在第几段（早于第一段时返回 0）。"""
-        index = bisect.bisect_right(self._starts, float(beat) + 1e-12) - 1
-        if index < 0:
-            return 0
-        if index >= len(self.segments):
-            return len(self.segments) - 1
-        return index
+        return seglib.segment_index_for_starts(self._starts, beat)
 
     def copy(self) -> "TimingMap":
         return TimingMap([BpmSegment(s.start_beat, s.bpm, s.beats_per_bar) for s in self.segments],
@@ -217,25 +224,6 @@ class TimingMap:
         """
         return int(self.segment_at(beat).beats_per_bar) > 0
 
-    def bar_start_at_or_before(self, beat: float) -> float:
-        """返回 beat 之前（含）最近的一条小节线。
-
-        * 每逢 BPM 变更一定新开一小节 —— 所以每条 BPM 记录的起点都是小节线；
-        * 关闭小节线的段落内只有起点那一条线，段内后续拍都算在“这一节”里；
-        * 一条都没有时返回第 0 拍。
-        """
-        beat = float(beat)
-        seg = self.segments[self._index_at(beat)]
-        step = float(seg.beats_per_bar)
-        if step <= 0:
-            return float(seg.start_beat)
-        n = math.floor((beat - seg.start_beat) / step + 1e-9)
-        return seg.start_beat + max(0, n) * step
-
-    def is_bar_start(self, beat: float, tol: float = 1e-6) -> bool:
-        """beat 是否正好落在小节线上（BPM 变更处一定有）。"""
-        return abs(self.bar_start_at_or_before(beat) - float(beat)) <= tol
-
     def bar_index_at(self, beat: float) -> Tuple[int, float]:
         """返回 (小节序号（从 0 开始，跨段累计）, 该小节内位置)。
 
@@ -271,16 +259,7 @@ class TimingMap:
 
     def segment_starts_between(self, start_beat: float, end_beat: float) -> List[float]:
         """(start_beat, end_beat) 内（不含端点）的段起点，按拍升序。"""
-        if end_beat <= start_beat:
-            return []
-        first = bisect.bisect_right(self._starts, float(start_beat))
-        out: List[float] = []
-        for index in range(first, len(self._starts)):
-            value = self._starts[index]
-            if value >= end_beat:
-                break
-            out.append(value)
-        return out
+        return seglib.segment_starts_between(self._starts, start_beat, end_beat)
 
     # ------------------------------------------------------------------ 序列化
     def to_dict(self) -> Dict[str, object]:
@@ -311,6 +290,8 @@ class TimingMap:
 
 
 def _clean_segment(seg: BpmSegment) -> BpmSegment:
+    if not config.is_valid_bpm(seg.bpm):
+        raise ValueError(f"BPM 超出允许范围：{seg.bpm!r}")
     return BpmSegment(
         start_beat=max(0.0, float(seg.start_beat)),
         bpm=max(1e-3, float(seg.bpm)),

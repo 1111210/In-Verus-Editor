@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, field
 from typing import List, Optional, Sequence, Tuple
 
@@ -17,19 +16,14 @@ from model.notes import (
     MouseRegion,
     MouseSlide,
     Note,
-    layer_rank,
     note_stack_key,
 )
-from model.speed import SpeedGroup
 from .view import ViewState
 
 # 单键厚度（细矩形，以判定时刻为垂直中点）
 TAP_MIN_PX = 9.0
 SLIDE_MIN_PX = 22.0
 REGION_SAMPLES = 40
-# 半透明重叠补丁的行扫描上限：正常输入远低于它（多边形已裁剪到鼠标平面），
-# 这里只是兜底，避免异常输入生成上万多边形点
-MAX_OVERLAP_ROWS = 600
 
 Bounds = Tuple[float, float, float, float]
 Point = Tuple[float, float]
@@ -194,15 +188,24 @@ def clip_polygon(points: Sequence[Point], rect: Bounds) -> List[Point]:
 def hit_signature(view: ViewState) -> tuple:
     """命中缓存的“有效性签名”：视图、物件数量或显示模式一变就失效。"""
     layout = view.layout
+    chart = view.chart
     return (
         round(float(view.current_beat), 6),
         round(float(view.px_per_second()), 6),
         int(layout.width),
         int(layout.height),
         round(float(layout.judgment_y), 6),
-        int(getattr(view.chart, "revision", 0)),
+        int(getattr(chart, "revision", 0)),
+        id(chart.timing),
+        int(getattr(chart.timing, "revision", 0)),
+        tuple(
+            (group.id, id(group), int(getattr(group, "revision", 0)))
+            for group in chart.speed_groups
+        ),
+        bool(view.settings.show_past_notes),
         bool(view.settings.ignore_speed_groups),
         bool(layout.nine_key),
+        bool(layout.overlay),
         tuple(round(float(x), 3) for rect in layout.lane_rects for x in rect),
     )
 
@@ -239,9 +242,13 @@ class HitCache:
         left, right = min(x0, x1), max(x0, x1)
         top, bottom = min(y0, y1), max(y0, y1)
         found: List[Note] = []
-        for note, bounds, _polygon in self.entries:
+        for note, bounds, polygon in self.entries:
             bx0, by0, bx1, by1 = bounds
             if bx1 < left or bx0 > right or by1 < top or by0 > bottom:
+                continue
+            if polygon is not None and not polygon_intersects_rect(
+                polygon, (left, top, right, bottom)
+            ):
                 continue
             found.append(note)
         return found
@@ -329,99 +336,21 @@ def region_beat_samples(
 ):
     """逐点给出空域/禁区的 (beat, progress, y)（按拍升序）。
 
-    长空域 / 禁区 + 大量速度段的关键约束，以及这里的做法：
-
-    * 断点 = 两端 ∪ 速度段边界 ∪ BPM 段边界。段内流速与每拍秒数都是常数，
-      y 随拍线性，所以折线用这些点表示就是精确的（变速 / BPM 变化不糊）；
-    * 距离按拍增量积分（每段一次乘法），整体 O(段数)，与空域跨度无关；
-    * 与可视带不相交的连续段只保留首尾两个点（段内线性 ⇒ 连接的直线仍在该侧，
-      形状不变），屏幕外的段边界不产生额外分点；
-    * 与可视带相交的段按屏幕高度细分，samples 是所有细分点的总预算 ——
-      一个空域被流速推成多段、几段同时可见时，每段都会单独细分，不会丢。
+    断点 = 两端 ∪ 该显示速度组内的速度段边界 ∪ BPM 段边界；区域骨架按谱面 /
+    时序 / 速度组版本缓存在 ``view.geometry``，每帧只按可视世界区间取出相关
+    分段并采样。与可视带不相交的连续段只保留首尾两个点；相交段按可见像素高度
+    细分，samples 是所有细分点的总预算。
     """
-    group = view.display_group(note)
-    timing = chart.timing
-    start, end = float(note.beat_start), float(note.beat_end)
-    span = end - start
-    if abs(span) < 1e-12:
-        yield start, 0.0, view.note_y(start, group)
-        return
+    skeleton = view.geometry.region_skeleton(note)
     low, high = visible_y_band(view)
-    low_beat, high_beat = (start, end) if start <= end else (end, start)
-    cuts = {start, end}
-    cuts.update(group.segment_starts_between(low_beat, high_beat))
-    cuts.update(timing.segment_starts_between(low_beat, high_beat))
-    ordered = sorted(cuts)
-
-    judgment_y = view.layout.judgment_y
-    px_per_second = view.px_per_second()
-    previous_beat = float(view.current_beat)
-    distance_seconds = 0.0
-    ys: List[float] = []
-    for index, beat in enumerate(ordered):
-        if index == 0:
-            # 第一段是「判定线 → 第一个断点」，可能跨好几个速度段：正常积分
-            distance_seconds += group.scroll_seconds(timing, previous_beat, beat)
-        else:
-            # 相邻断点之间 v 与 spb 都是常数：直接相乘，避免每点都走一遍积分
-            distance_seconds += (
-                group.multiplier_at(previous_beat)
-                * timing.seconds_per_beat(previous_beat)
-                * (beat - previous_beat)
-            )
-        previous_beat = beat
-        ys.append(judgment_y - distance_seconds * px_per_second)
-
-    budget = max(2, int(samples))
-    emitted: List[Tuple[float, float, float]] = []
-    run: List[int] = []          # 连续落在可视带同一侧的段（只记端点下标）
-    run_side = 0
-
-    def progress_of(beat: float) -> float:
-        return (beat - start) / span
-
-    def push_point(index: int) -> None:
-        beat, y = ordered[index], ys[index]
-        if emitted and abs(emitted[-1][0] - beat) < 1e-9:
-            return
-        emitted.append((beat, progress_of(beat), y))
-
-    def flush_run() -> None:
-        nonlocal run, run_side
-        if run:
-            push_point(run[0])
-            if len(run) > 1:
-                push_point(run[-1])
-            run = []
-        run_side = 0
-
-    for index in range(len(ordered) - 1):
-        y_a, y_b = ys[index], ys[index + 1]
-        piece_low, piece_high = (y_a, y_b) if y_a <= y_b else (y_b, y_a)
-        if piece_high < low or piece_low > high:
-            side = -1 if piece_high < low else 1
-            if side != run_side:
-                flush_run()
-                run_side = side
-            run.append(index)
-            run.append(index + 1)
-            continue
-        flush_run()
-        push_point(index)
-        visible_px = min(piece_high, high) - max(piece_low, low)
-        steps = min(budget, max(1, int(visible_px / 18.0) + 1))
-        for step in range(1, steps):
-            ratio = step / steps
-            beat = ordered[index] + (ordered[index + 1] - ordered[index]) * ratio
-            y = y_a + (y_b - y_a) * ratio
-            progress = progress_of(beat)
-            emitted.append((beat, progress, y))
-        budget -= max(0, steps - 1)
-        push_point(index + 1)
-    flush_run()
-    emitted.sort(key=lambda item: item[0])
-    for item in emitted:
-        yield item
+    yield from skeleton.sample(
+        samples,
+        current_world=skeleton.scroll.value_at(float(view.current_beat)),
+        judgment_y=view.layout.judgment_y,
+        px_per_second=view.px_per_second(),
+        visible_y_low=low,
+        visible_y_high=high,
+    )
 
 
 def region_polygon(note: MouseRegion, chart: Chart, view: ViewState, samples: int = REGION_SAMPLES) -> List[Point]:
@@ -429,33 +358,6 @@ def region_polygon(note: MouseRegion, chart: Chart, view: ViewState, samples: in
     left_edge, right_edge = region_edges(note, chart, view, samples)
     polygon = left_edge + list(reversed(right_edge))
     return clip_polygon(polygon, mouse_pane_rect(view))
-
-
-def sample_beats(
-    beat_start: float,
-    beat_end: float,
-    group: SpeedGroup,
-    samples: int = REGION_SAMPLES,
-) -> List[Tuple[float, float]]:
-    """给出采样点 (beat, progress)：等分采样 + 速度段边界（保证折点精确）。
-
-    流速在速度段边界会发生跳变，物件轨迹在那里有折点。只在等分点上采样会把折点
-    用直线糊掉，导致“看起来的位置”和“真实积分位置”不一致 —— 因此在采样时强制
-    把落在区间内的速度段起点也作为采样点。
-    """
-    samples = max(1, int(samples))
-    span = float(beat_end) - float(beat_start)
-    if abs(span) < 1e-12:
-        return [(float(beat_start), 0.0)]
-    beats = {float(beat_start), float(beat_end)}
-    for i in range(samples + 1):
-        beats.add(float(beat_start) + span * i / samples)
-    for start in group.segment_starts_between(
-        min(beat_start, beat_end), max(beat_start, beat_end)
-    ):
-        beats.add(float(start))
-    ordered = sorted(beats)
-    return [(beat, (beat - beat_start) / span) for beat in ordered]
 
 
 def region_bounds(note: MouseRegion, chart: Chart, view: ViewState) -> Optional[Bounds]:
@@ -487,144 +389,6 @@ def note_bounds(note: Note, chart: Chart, view: ViewState) -> Optional[Bounds]:
     return None
 
 
-# ---------------------------------------------------------------- 多边形叠加
-def polygon_row_intervals(
-    points: Sequence[Point], y: float, eps: float = 1e-9
-) -> List[Tuple[float, float]]:
-    """扫描线 y 与多边形的交点区间（奇偶规则；无交点时为空列表）。"""
-    crossings: List[float] = []
-    count = len(points)
-    for index in range(count):
-        x0, y0 = points[index]
-        x1, y1 = points[(index + 1) % count]
-        if abs(y1 - y0) <= eps:
-            continue
-        low, high = (y0, y1) if y0 < y1 else (y1, y0)
-        if low <= y < high:            # 半开区间：顶点只算一次
-            crossings.append(x0 + (x1 - x0) * (y - y0) / (y1 - y0))
-    crossings.sort()
-    return [
-        (crossings[i], crossings[i + 1])
-        for i in range(0, len(crossings) - 1, 2)
-    ]
-
-
-def polygon_overlap(
-    first: Sequence[Point],
-    second: Sequence[Point],
-    step: float = 3.0,
-    band: Optional[Tuple[float, float]] = None,
-) -> Optional[List[Point]]:
-    """两个简单多边形的交集多边形；无法用单一区间表示时返回 None。
-
-    逐行扫描：每行取两个多边形的横向区间求交，交集必须恰好一段，
-    结果拼成一个左右两条边的多边形。用于把两层半透明填充的重叠处补成合成色。
-    band 给出真正需要绘制的纵向范围（屏幕），扫描只在这个范围内进行 ——
-    长空域 / 禁区被速度组推到很远时，包围盒可能高达几万像素。
-    """
-    if len(first) < 3 or len(second) < 3:
-        return None
-    # 交集只可能落在两个包围盒的交集里：先取包围盒交集，避免长空域 /
-    # 禁区被扫描几万行（那是纯粹的浪费，还会生成巨大的多边形）
-    first_ys = [p[1] for p in first]
-    second_ys = [p[1] for p in second]
-    top = max(min(first_ys), min(second_ys))
-    bottom = min(max(first_ys), max(second_ys))
-    if band is not None:
-        top = max(top, float(band[0]))
-        bottom = min(bottom, float(band[1]))
-    if bottom - top < 2.0:
-        return None
-    rows = max(2, int((bottom - top) / max(1.0, float(step))))
-    rows = min(rows, MAX_OVERLAP_ROWS)
-    left_points: List[Point] = []
-    right_points: List[Point] = []
-    started = False
-    ended = False
-    for index in range(rows + 1):
-        if index >= rows:
-            # 最后一行贴着下沿取：扫描用半开区间 [low, high)，正好落在下沿的行会被
-            # 判成空，补丁因此比真实范围短一行（同时间同边界的空域 / 禁区叠加时，
-            # 补丁盖不满整个禁区，看起来禁区比实际短）。真实交集到不了下沿时，
-            # 这一行同样取不到区间，不会把补丁撑长。
-            y = bottom - 1e-6
-        else:
-            y = top + (bottom - top) * index / rows
-        first_intervals = polygon_row_intervals(first, y)
-        second_intervals = polygon_row_intervals(second, y)
-        if len(first_intervals) > 1 or len(second_intervals) > 1:
-            return None
-        if not first_intervals or not second_intervals:
-            ended = ended or started
-            continue
-        x0 = max(first_intervals[0][0], second_intervals[0][0])
-        x1 = min(first_intervals[0][1], second_intervals[0][1])
-        if x1 - x0 <= 0.5:
-            ended = ended or started
-            continue
-        if ended:
-            return None                # 交集在中间断开：不合成单一多边形
-        started = True
-        left_points.append((x0, y))
-        right_points.append((x1, y))
-    if len(left_points) < 2:
-        return None
-    return left_points + list(reversed(right_points))
-
-
-def polygon_overlap_strips(
-    first: Sequence[Point],
-    second: Sequence[Point],
-    step: float = 2.0,
-    band: Optional[Tuple[float, float]] = None,
-) -> List[Bounds]:
-    """逐行扫描两个多边形的全部交集，返回矩形条。
-
-    这是 ``polygon_overlap`` 的通用兜底：一个扫描行允许多段交集，交集也可以
-    在纵向断开。只需要结果的正确性，不做跨行合并等性能优化。
-    """
-    if len(first) < 3 or len(second) < 3:
-        return []
-    first_ys = [p[1] for p in first]
-    second_ys = [p[1] for p in second]
-    top = max(min(first_ys), min(second_ys))
-    bottom = min(max(first_ys), max(second_ys))
-    if band is not None:
-        top = max(top, float(band[0]))
-        bottom = min(bottom, float(band[1]))
-    if bottom <= top:
-        return []
-
-    row_height = max(1e-6, float(step))
-    rows = max(1, int(math.ceil((bottom - top) / row_height)))
-    strips: List[Bounds] = []
-    for index in range(rows):
-        y0 = top + (bottom - top) * index / rows
-        y1 = top + (bottom - top) * (index + 1) / rows
-        y = (y0 + y1) / 2.0
-        first_intervals = polygon_row_intervals(first, y)
-        second_intervals = polygon_row_intervals(second, y)
-        intersections: List[Tuple[float, float]] = []
-        for a0, a1 in first_intervals:
-            for b0, b1 in second_intervals:
-                x0 = max(a0, b0)
-                x1 = min(a1, b1)
-                if x1 - x0 > 0.25:
-                    intersections.append((x0, x1))
-        if not intersections:
-            continue
-        intersections.sort()
-        merged: List[Tuple[float, float]] = []
-        for x0, x1 in intersections:
-            if merged and x0 <= merged[-1][1] + 1e-6:
-                merged[-1] = (merged[-1][0], max(merged[-1][1], x1))
-            else:
-                merged.append((x0, x1))
-        for x0, x1 in merged:
-            strips.append((x0, y0, x1, y1))
-    return strips
-
-
 def point_in_rect(px: float, py: float, bounds: Bounds, pad: float = 0.0) -> bool:
     x0, y0, x1, y1 = bounds
     return (x0 - pad) <= px <= (x1 + pad) and (y0 - pad) <= py <= (y1 + pad)
@@ -645,6 +409,22 @@ def point_in_polygon(px: float, py: float, points: Sequence[Point]) -> bool:
                 inside = not inside
         j = i
     return inside
+
+
+def polygon_intersects_rect(points: Sequence[Point], rect: Bounds) -> bool:
+    """多边形与矩形是否有面积相交（仅擦边、单点接触不算）。"""
+    if len(points) < 3:
+        return False
+    x0, y0, x1, y1 = rect
+    clipped = clip_polygon(points, (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)))
+    if len(clipped) < 3:
+        return False
+    area2 = 0.0
+    previous = clipped[-1]
+    for current in clipped:
+        area2 += previous[0] * current[1] - current[0] * previous[1]
+        previous = current
+    return abs(area2) > 1e-6
 
 
 def note_hit(note: Note, chart: Chart, view: ViewState, x: float, y: float) -> bool:
@@ -709,6 +489,11 @@ def notes_in_box(
     found: List[Note] = []
     for note in view.candidate_notes(chart.sorted_notes()):
         if not note_in_time(note, view.current_beat, show_past):
+            continue
+        if isinstance(note, MouseRegion):
+            polygon = region_polygon(note, chart, view)
+            if polygon_intersects_rect(polygon, (left, top, right, bottom)):
+                found.append(note)
             continue
         bounds = note_bounds(note, chart, view)
         if bounds is None:

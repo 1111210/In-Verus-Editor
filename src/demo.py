@@ -26,6 +26,7 @@ from model.lanes import (
 from model.notes import BoundaryCurve, LaneNote, MouseRegion, MouseSlide
 from model.speed import SpeedSegment
 from model.timing import BpmSegment, TimingMap
+from model.validate import validate_chart_metadata
 
 
 def project_root() -> str:
@@ -81,7 +82,7 @@ def build_demo_chart() -> Chart:
     hold_multi = LaneNote(chart.new_note_id("L"), 1, 4, 20.0, 22.0)
     chart.add(hold_multi)
 
-    # 临时轨道：三条轨道始终同时出现 / 消失，谱面开始时不存在
+    # 临时轨道：三条轨道始终同时出现 / 消失，首个事件之前不存在
     chart.lane_changes = LaneChangeMap(
         [
             LaneChangeEvent(config.LANE_CHANGE_IN, 0.0, 2.0),
@@ -231,7 +232,33 @@ def selftest(verbose: bool = True) -> Tuple[bool, List[str]]:
     check.ok(changes.state_at(10.0) == config.LANE_CHANGE_STATE_PRESENT, "淡入后完全出现")
     check.ok(changes.state_at(29.0) == config.LANE_CHANGE_STATE_FADING, "淡出中为过渡状态")
     check.ok(changes.state_at(31.0) == config.LANE_CHANGE_STATE_ABSENT, "淡出后不存在")
+    check.ok(changes.uses_nine_key_at(0.0), "自动确定从淡入开始拍显示 9K")
+    check.ok(changes.uses_nine_key_at(29.0), "自动确定在淡出过程中保持 9K")
+    check.ok(not changes.uses_nine_key_at(31.0), "自动确定在淡出结束后回到 6K")
+    check.ok(changes.uses_nine_key_at(32.0), "自动确定在下一次淡入开始拍显示 9K")
+    check.ok(not changes.uses_nine_key_at(74.0), "自动确定在最后一次淡出结束拍回到 6K")
     check.ok(changes.validation_error() is None, "示例谱面的轨道数改变事件顺序合法")
+    negative_changes = LaneChangeMap(
+        [
+            LaneChangeEvent(config.LANE_CHANGE_IN, -6.0, -4.0),
+            LaneChangeEvent(config.LANE_CHANGE_OUT, -2.0, -1.0),
+        ]
+    )
+    check.ok(negative_changes.validation_error() is None, "轨道数改变事件允许负拍")
+    check.ok(
+        negative_changes.state_at(-3.0) == config.LANE_CHANGE_STATE_PRESENT,
+        "负拍淡入后临时轨道为出现状态",
+    )
+    check.ok(
+        negative_changes.uses_nine_key_at(-3.0),
+        "自动确定轨道数在负拍事件期间显示 9K",
+    )
+    candidate = chart.to_dict()
+    candidate["lane_changes"] = negative_changes.to_dict()
+    check.ok(
+        not validate_chart_metadata(candidate),
+        "谱面检查接受负拍的轨道数改变事件",
+    )
     segments = changes.segments(0.0, 40.0)
     check.ok(
         [state for _low, _high, state in segments]

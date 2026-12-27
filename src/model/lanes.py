@@ -5,23 +5,23 @@
 9K 显示时它们分别占据第 3、5、7 条轨道。
 
 轨道数改变事件描述三条临时轨道共同的淡入 / 淡出：三条临时轨道始终同时
-出现、同时消失。谱面开始时它们都不存在，所以第一个事件必须是淡入。
+出现、同时消失。首个事件之前它们都不存在，所以第一个事件必须是淡入。
 """
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import config
-
-EPS = 1e-9
 
 TEMP_LANE_POSITIONS: Tuple[float, ...] = tuple(
     float(value) for value in config.TEMPORARY_LANE_POSITIONS
 )
 LANE_POSITIONS: Tuple[float, ...] = tuple(float(value) for value in config.LANE_POSITIONS)
+_LANE_POSITION_INDEX = {position: index for index, position in enumerate(LANE_POSITIONS)}
 
 
 # ---------------------------------------------------------------- 编号与显示
@@ -64,16 +64,15 @@ def normalize_lane_position(value: float, fallback: float = 0.0) -> float:
         return LANE_POSITIONS[0]
     if number >= LANE_POSITIONS[-1]:
         return LANE_POSITIONS[-1]
+    if number in _LANE_POSITION_INDEX:
+        return float(number)
     return min(LANE_POSITIONS, key=lambda candidate: abs(candidate - number))
 
 
 def lane_position_index(value: float) -> int:
     """合法轨道位置在 LANE_POSITIONS 中的下标（0..8）。"""
     position = normalize_lane_position(value)
-    for index, candidate in enumerate(LANE_POSITIONS):
-        if abs(candidate - position) <= 1e-9:
-            return index
-    return 0
+    return _LANE_POSITION_INDEX.get(position, 0)
 
 
 def lane_position_from_index(index: int) -> float:
@@ -81,6 +80,7 @@ def lane_position_from_index(index: int) -> float:
     return LANE_POSITIONS[max(0, min(len(LANE_POSITIONS) - 1, int(index)))]
 
 
+@lru_cache(maxsize=8192)
 def lane_span_length(lane_start: float, lane_end: float) -> int:
     """两条轨道之间包含多少条物理轨道（含端点）。"""
     low = lane_position_index(min(lane_start, lane_end))
@@ -100,6 +100,7 @@ def lane_display_index(value: float, nine_key: bool) -> int:
     return int(math.floor(position + 1e-9))
 
 
+@lru_cache(maxsize=8192)
 def lane_covers_original(lane_start: float, lane_end: float) -> bool:
     """轨道区间是否覆盖至少一条原始轨道（0..5）。"""
     low, high = sorted(
@@ -111,6 +112,7 @@ def lane_covers_original(lane_start: float, lane_end: float) -> bool:
     )
 
 
+@lru_cache(maxsize=8192)
 def lane_display_span(
     lane_start: float, lane_end: float, nine_key: bool
 ) -> Tuple[int, int]:
@@ -320,6 +322,10 @@ class LaneChangeMap:
                 else config.LANE_CHANGE_STATE_ABSENT
             )
         return state
+
+    def uses_nine_key_at(self, beat: float) -> bool:
+        """自动确定轨道数：临时轨道开始淡入到完成淡出之间显示 9K。"""
+        return self.state_at(beat) != config.LANE_CHANGE_STATE_ABSENT
 
     def segments(
         self, beat_low: float, beat_high: float

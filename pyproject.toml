@@ -10,12 +10,11 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "In Falsus Community" }]
-dependencies = []
+dependencies = ["PySide6-Essentials>=6.12.1,<6.13"]
 
 [project.optional-dependencies]
-# 真实音频播放；演示模式（软件渲染的游玩视角预览）同样使用它
+# 真实音频播放与自动测定 BPM；需要 pygame-ce 与 numpy
 audio = ["pygame-ce>=2.5.0", "numpy>=1.26"]
-preview = ["pygame-ce>=2.5.0"]
 all = ["pygame-ce>=2.5.0", "numpy>=1.26"]
 # 仅构建 Windows 发布包时需要
 build = ["pyinstaller>=6.22.3"]
@@ -26,15 +25,20 @@ infalsus-editor = "app:main"
 [tool.setuptools]
 package-dir = { "" = "src" }
 py-modules = [
-    "app",
-    "audio",
+    "bpm_detect",
     "chart_io",
+    "chart_test_runner",
+    "chart_testing",
     "config",
     "demo",
     "editor_settings",
     "global_settings",
     "metronome",
+    "settings_migrations",
     "settings_store",
     "shortcuts",
 ]
-packages = ["model", "preview", "ui"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["app*", "audio*", "model*", "plugin_system*", "ui*"]

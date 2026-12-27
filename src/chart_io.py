@@ -14,8 +14,10 @@ import tempfile
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 import config
-from model.chart import Chart
+from model.audio_file import resolve_audio_path
+from model.chart import Chart, METADATA_FIELDS
 from model.lanes import is_lane_position, is_temporary_lane
+from model.notes import NOTE_FORBIDDEN, NOTE_LANE, NOTE_REGION, NOTE_SLIDE
 
 
 class ChartDataError(ValueError):
@@ -26,9 +28,7 @@ _ROOT_KEYS = {
     "format", "version", "metadata", "timing", "lane_changes",
     "speed_groups", "lanes", "mouse",
 }
-_METADATA_KEYS = {
-    "title", "artist", "difficulty_name", "difficulty_level", "author", "audio_file",
-}
+_METADATA_KEYS = set(METADATA_FIELDS)
 _TIMING_KEYS = {"offset_ms", "bpm_segments"}
 _LANE_CHANGES_KEYS = {"events"}
 # lane 是旧版逐轨事件的字段；新格式的三条临时轨道共用同一份事件表。
@@ -38,10 +38,10 @@ _GROUP_KEYS = {"id", "name", "segments", "note_ids"}
 _SPEED_KEYS = {"start_beat", "multiplier"}
 _COMMON_NOTE_KEYS = {"id", "type", "group"}
 _NOTE_KEYS_BY_TYPE = {
-    "lane": {"lane_start", "lane_end", "beat_start", "beat_end"},
-    "region": {"beat_start", "beat_end", "left", "right"},
-    "forbidden": {"beat_start", "beat_end", "left", "right"},
-    "slide": {"beat", "x_start", "x_end"},
+    NOTE_LANE: {"lane_start", "lane_end", "beat_start", "beat_end"},
+    NOTE_REGION: {"beat_start", "beat_end", "left", "right"},
+    NOTE_FORBIDDEN: {"beat_start", "beat_end", "left", "right"},
+    NOTE_SLIDE: {"beat", "x_start", "x_end"},
 }
 _CURVE_KEYS = {"start", "end", "ease"}
 
@@ -54,11 +54,7 @@ def _unknown_keys(
             warnings.append(f"{path}.{key}：未识别字段，保存时保留。")
 
 
-def _inspect_chart_data(data: Dict[str, Any]) -> List[str]:
-    """收集未识别字段和明显的类型异常，不阻止可能的物件继续加载。"""
-    warnings: List[str] = []
-    _unknown_keys(data, _ROOT_KEYS, "<root>", warnings)
-
+def _inspect_root_fields(data: Dict[str, Any], warnings: List[str]) -> None:
     if "format" in data and not isinstance(data.get("format"), str):
         warnings.append("<root>.format：预期字符串，保存时使用规范值。")
     elif "format" in data and data.get("format") != config.CHART_FORMAT:
@@ -66,6 +62,8 @@ def _inspect_chart_data(data: Dict[str, Any]) -> List[str]:
     if "version" in data and not isinstance(data.get("version"), (int, float)):
         warnings.append("<root>.version：预期数字，保存时使用规范值。")
 
+
+def _inspect_metadata_section(data: Dict[str, Any], warnings: List[str]) -> None:
     metadata = data.get("metadata")
     if metadata is not None:
         if not isinstance(metadata, dict):
@@ -76,6 +74,8 @@ def _inspect_chart_data(data: Dict[str, Any]) -> List[str]:
                 if key in metadata and not isinstance(metadata[key], str):
                     warnings.append(f"metadata.{key}：预期字符串，加载时会转换。")
 
+
+def _inspect_timing_section(data: Dict[str, Any], warnings: List[str]) -> None:
     timing = data.get("timing")
     if timing is not None:
         if not isinstance(timing, dict):
@@ -100,7 +100,21 @@ def _inspect_chart_data(data: Dict[str, Any]) -> List[str]:
                             warnings.append(
                                 f"timing.bpm_segments[{index}].{key}：预期数字。"
                             )
+                    bpm = segment.get("bpm")
+                    if (
+                        isinstance(bpm, bool)
+                        or (
+                            isinstance(bpm, (int, float))
+                            and not config.is_valid_bpm(bpm)
+                        )
+                    ):
+                        warnings.append(
+                            f"timing.bpm_segments[{index}].bpm：必须是大于 "
+                            f"{config.BPM_MIN:g} 且不超过 {config.BPM_MAX:g} 的有限数值。"
+                        )
 
+
+def _inspect_lane_changes_section(data: Dict[str, Any], warnings: List[str]) -> None:
     lane_changes = data.get("lane_changes")
     if lane_changes is not None:
         if not isinstance(lane_changes, dict):
@@ -136,10 +150,10 @@ def _inspect_chart_data(data: Dict[str, Any]) -> List[str]:
                     end = event.get("end_beat")
                     if isinstance(start, (int, float)) and isinstance(end, (int, float)):
                         if float(end) <= float(start):
-                            warnings.append(
-                                f"{path}：结束拍必须大于开始拍。"
-                            )
+                            warnings.append(f"{path}：结束拍必须大于开始拍。")
 
+
+def _inspect_speed_groups_section(data: Dict[str, Any], warnings: List[str]) -> None:
     groups = data.get("speed_groups")
     if groups is not None and not isinstance(groups, list):
         warnings.append("<root>.speed_groups：预期数组，已使用默认速度组。")
@@ -177,6 +191,8 @@ def _inspect_chart_data(data: Dict[str, Any]) -> List[str]:
                                 f"speed_groups[{index}].segments[{seg_index}].{key}：预期数字。"
                             )
 
+
+def _inspect_note_sections(data: Dict[str, Any], warnings: List[str]) -> None:
     for section in ("lanes", "mouse"):
         notes = data.get(section)
         if notes is not None and not isinstance(notes, list):
@@ -199,15 +215,15 @@ def _inspect_chart_data(data: Dict[str, Any]) -> List[str]:
             if "group" in note and not isinstance(note.get("group"), int):
                 warnings.append(f"{path}.group：预期整数。")
             numeric_keys = {
-                "lane": ("lane_start", "lane_end", "beat_start", "beat_end"),
-                "region": ("beat_start", "beat_end"),
-                "forbidden": ("beat_start", "beat_end"),
-                "slide": ("beat", "x_start", "x_end"),
+                NOTE_LANE: ("lane_start", "lane_end", "beat_start", "beat_end"),
+                NOTE_REGION: ("beat_start", "beat_end"),
+                NOTE_FORBIDDEN: ("beat_start", "beat_end"),
+                NOTE_SLIDE: ("beat", "x_start", "x_end"),
             }.get(str(note_type), ())
             for key in numeric_keys:
                 if key in note and not isinstance(note.get(key), (int, float)):
                     warnings.append(f"{path}.{key}：预期数字。")
-            if note_type == "lane":
+            if note_type == NOTE_LANE:
                 for key in ("lane_start", "lane_end"):
                     value = note.get(key)
                     if not isinstance(value, (int, float)):
@@ -230,7 +246,20 @@ def _inspect_chart_data(data: Dict[str, Any]) -> List[str]:
                             warnings.append(f"{path}.{curve_key}.{key}：预期数字。")
                     if "ease" in curve and not isinstance(curve.get("ease"), str):
                         warnings.append(f"{path}.{curve_key}.ease：预期字符串。")
+
+
+def _inspect_chart_data(data: Dict[str, Any]) -> List[str]:
+    """收集未识别字段和明显的类型异常，不阻止可能的物件继续加载。"""
+    warnings: List[str] = []
+    _unknown_keys(data, _ROOT_KEYS, "<root>", warnings)
+    _inspect_root_fields(data, warnings)
+    _inspect_metadata_section(data, warnings)
+    _inspect_timing_section(data, warnings)
+    _inspect_lane_changes_section(data, warnings)
+    _inspect_speed_groups_section(data, warnings)
+    _inspect_note_sections(data, warnings)
     return warnings
+
 
 
 def _has_recognized_root(data: Dict[str, Any]) -> bool:
@@ -417,24 +446,7 @@ def copy_audio_into_chart_dir(
 
 def chart_audio_path(chart_path: Optional[str], chart: Chart) -> Optional[str]:
     """返回谱面对应音频的绝对路径（不存在时返回 None）。"""
-    rel = (chart.metadata.audio_file or "").strip()
-    if not rel:
-        return None
-    candidates = []
-    if os.path.isabs(rel):
-        candidates.append(rel)
-    else:
-        if chart_path:
-            candidates.append(os.path.join(default_chart_dir(chart_path), rel))
-        candidates.append(os.path.abspath(rel))
-        base = os.path.basename(rel)
-        if chart_path:
-            # 音频也可位于谱面目录下的 audio/ 子目录
-            candidates.append(os.path.join(default_chart_dir(chart_path), "audio", base))
-    for candidate in candidates:
-        if os.path.isfile(candidate):
-            return os.path.abspath(candidate)
-    return None
+    return resolve_audio_path(chart.metadata.audio_file, chart_path)
 
 
 def prepare_audio_for_chart_save(

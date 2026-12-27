@@ -59,3 +59,19 @@ tools/
 # `python run_editor.py --make-demo` 随时重新生成。
 # 其中的音频、临时测试谱面等自然也一并忽略。
 charts/
+
+# ------------------------------------------------------------- 用户插件
+# 只跟踪内置的「空域转滑键」示例；其他插件目录、文件与用户插件附带内容全部忽略。
+/plugins/*
+!/plugins/region_to_slides/
+!/plugins/region_to_slides/**
+# 上面的示例例外会覆盖更早的缓存规则，这里在示例目录内重新排除运行产物。
+/plugins/region_to_slides/__pycache__/
+/plugins/region_to_slides/**/__pycache__/
+/plugins/region_to_slides/**/*.py[cod]
+/plugins/region_to_slides/**/*.log
+
+# --------------------------------------------------- 归档的旧界面与渲染实现
+# 迁移前的 Tk 界面、渲染器、贴图生成参考与旧演示视图仅保留在本机备查：
+# 不入库、不被任何代码引用、不参与打包。
+src/legacy/
