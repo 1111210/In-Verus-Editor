@@ -7,8 +7,10 @@
 
 from __future__ import annotations
 
+import bisect
 import json
 import os
+import re
 import shutil
 import tempfile
 from typing import Any, Dict, List, Mapping, Optional, Tuple
@@ -44,6 +46,119 @@ _NOTE_KEYS_BY_TYPE = {
     NOTE_SLIDE: {"beat", "x_start", "x_end"},
 }
 _CURVE_KEYS = {"start", "end", "ease"}
+_NOTE_WARNING_PATH = re.compile(r"^(lanes|mouse)\[(\d+)\](.*)$")
+
+
+def _json_path_text(path: Tuple[Any, ...]) -> str:
+    """把字段路径转为警告使用的文本形式。"""
+    if not path:
+        return "<root>"
+    if len(path) == 1 or path[0] not in _ROOT_KEYS:
+        text = "<root>"
+    else:
+        text = ""
+    for part in path:
+        if isinstance(part, int):
+            text += f"[{part}]"
+        else:
+            text += ("." if text else "") + str(part)
+    return text
+
+
+def _json_line_numbers(text: str) -> Dict[str, int]:
+    """返回每个 JSON 字段路径对应的值起始行号。
+
+    输入文本必须已经通过 ``json.loads`` 校验。对象字段与数组元素分别按
+    字段名和下标记入路径，字段值跨行时以值的起始位置为准。
+    """
+    decoder = json.JSONDecoder()
+    line_starts = [0]
+    line_starts.extend(match.end() for match in re.finditer("\n", text))
+    positions: Dict[Tuple[Any, ...], int] = {}
+    length = len(text)
+
+    def skip_space(index: int) -> int:
+        while index < length and text[index] in " \t\r\n":
+            index += 1
+        return index
+
+    def line_at(index: int) -> int:
+        return bisect.bisect_right(line_starts, index)
+
+    def scan_value(path: Tuple[Any, ...], index: int) -> int:
+        index = skip_space(index)
+        positions[path] = line_at(index)
+        marker = text[index]
+        if marker == "{":
+            index = skip_space(index + 1)
+            if text[index] == "}":
+                return index + 1
+            while True:
+                index = skip_space(index)
+                key, end = decoder.raw_decode(text, index)
+                if not isinstance(key, str):
+                    raise ValueError("expected object key")
+                index = skip_space(end)
+                if text[index] != ":":
+                    raise ValueError("expected colon")
+                index = scan_value(path + (key,), index + 1)
+                index = skip_space(index)
+                if text[index] == ",":
+                    index += 1
+                    continue
+                if text[index] == "}":
+                    return index + 1
+                raise ValueError("expected comma or closing brace")
+        if marker == "[":
+            index = skip_space(index + 1)
+            if text[index] == "]":
+                return index + 1
+            item_index = 0
+            while True:
+                index = scan_value(path + (item_index,), index)
+                item_index += 1
+                index = skip_space(index)
+                if text[index] == ",":
+                    index += 1
+                    continue
+                if text[index] == "]":
+                    return index + 1
+                raise ValueError("expected comma or closing bracket")
+        _, end = decoder.raw_decode(text, index)
+        return end
+
+    scan_value((), 0)
+    return {
+        _json_path_text(path): line for path, line in positions.items()
+    }
+
+
+def _warning_with_location(
+    warning: str, data: Dict[str, Any], line_by_path: Mapping[str, int]
+) -> str:
+    """在警告前附上文件行号，并为物件路径补充原始 JSON 中定义的 id。"""
+    prefix, separator, detail = warning.partition("：")
+    if not separator:
+        return warning
+    line = line_by_path.get(prefix)
+    note_match = _NOTE_WARNING_PATH.fullmatch(prefix)
+    if note_match is not None:
+        section, index_text, suffix = note_match.groups()
+        index = int(index_text)
+        extras: List[str] = []
+        notes = data.get(section)
+        note = notes[index] if isinstance(notes, list) and index < len(notes) else None
+        if isinstance(note, dict):
+            note_id = note.get("id")
+            if isinstance(note_id, str) and note_id:
+                extras.append(f"id={note_id}")
+        if line is not None:
+            extras.append(f"第 {line} 行")
+        if extras:
+            prefix = f"{section}[{index}]（{'，'.join(extras)}）{suffix}"
+    elif line is not None:
+        prefix = f"{prefix}（第 {line} 行）"
+    return f"{prefix}：{detail}"
 
 
 def _unknown_keys(
@@ -337,14 +452,16 @@ def save_chart(chart: Chart, path: str) -> str:
 def load_chart(path: str) -> Tuple[Chart, Dict[str, Any]]:
     """容错读取谱面，返回 (谱面, 原始字典)。
 
-    可识别内容会继续加载；脏字段和跳过的对象记录在 ``chart.load_warnings``。
+    可识别内容会继续加载；脏字段和跳过的对象记录在 ``chart.load_warnings``，
+    并附上原始 JSON 中的物件 id 与文件行号。
     文件不存在、JSON 无效或完全无法识别时抛出异常。
     """
     if not os.path.isfile(path):
         raise FileNotFoundError(f"文件未找到：{path}")
     try:
         with open(path, "r", encoding="utf-8") as handle:
-            data = json.load(handle)
+            text = handle.read()
+        data = json.loads(text)
     except json.JSONDecodeError as exc:
         raise ChartDataError(
             f"不是有效的 JSON：第 {exc.lineno} 行第 {exc.colno} 列，{exc.msg}"
@@ -357,6 +474,19 @@ def load_chart(path: str) -> Tuple[Chart, Dict[str, Any]]:
         )
     chart = Chart.from_dict(data)
     warnings = _inspect_chart_data(data)
+    if chart.load_warnings or warnings:
+        try:
+            line_by_path = _json_line_numbers(text)
+        except (IndexError, RecursionError, TypeError, ValueError):
+            line_by_path = {}
+        chart.load_warnings = [
+            _warning_with_location(warning, data, line_by_path)
+            for warning in chart.load_warnings
+        ]
+        warnings = [
+            _warning_with_location(warning, data, line_by_path)
+            for warning in warnings
+        ]
     for warning in warnings:
         if warning not in chart.load_warnings:
             chart.load_warnings.append(warning)

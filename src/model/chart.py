@@ -494,16 +494,20 @@ class Chart:
         if isinstance(metadata, dict):
             chart.metadata = Metadata.from_dict(metadata)
         elif metadata is not None:
-            chart.load_warnings.append("metadata 不是对象，已使用默认元数据。")
+            chart.load_warnings.append(
+                "<root>.metadata：不是对象，已使用默认元数据。"
+            )
 
         timing = raw.get("timing")
         if isinstance(timing, dict):
             try:
                 chart.timing = TimingMap.from_dict(timing)
             except Exception as exc:
-                chart.load_warnings.append(f"timing 无法解析，已使用默认时间轴：{exc}")
+                chart.load_warnings.append(
+                    f"<root>.timing：无法解析，已使用默认时间轴：{exc}"
+                )
         elif timing is not None:
-            chart.load_warnings.append("timing 不是对象，已使用默认时间轴。")
+            chart.load_warnings.append("<root>.timing：不是对象，已使用默认时间轴。")
 
         lane_changes = raw.get("lane_changes")
         if isinstance(lane_changes, dict):
@@ -516,7 +520,7 @@ class Chart:
                             event_data
                         )
                         chart.load_warnings.append(
-                            f"lane_changes.events[{index}] 不是对象，已跳过。"
+                            f"lane_changes.events[{index}]：不是对象，已跳过。"
                         )
                         continue
                     try:
@@ -526,7 +530,7 @@ class Chart:
                             event_data
                         )
                         chart.load_warnings.append(
-                            f"lane_changes.events[{index}] 无法解析，已跳过：{exc}"
+                            f"lane_changes.events[{index}]：无法解析，已跳过：{exc}"
                         )
                 # 旧版把同一条事件分别写在三条临时轨道上；读入后合并为统一时间线。
                 # 三份完全一致时是无损迁移，不一致时提示谱师重新确认。
@@ -571,36 +575,38 @@ class Chart:
                         or len(legacy_schedules) < len(config.TEMPORARY_LANE_POSITIONS)
                     ):
                         chart.load_warnings.append(
-                            "lane_changes：旧版逐轨事件已合并为统一事件表；"
+                            "<root>.lane_changes：旧版逐轨事件已合并为统一事件表；"
                             "三条临时轨道始终同时淡入 / 淡出。"
                         )
                 chart.lane_changes = LaneChangeMap(events)
                 error = validate_lane_change_events(chart.lane_changes.events)
                 if error:
-                    chart.load_warnings.append(f"lane_changes：{error}")
+                    chart.load_warnings.append(f"<root>.lane_changes：{error}")
             else:
-                chart.load_warnings.append("lane_changes.events 不是数组，已忽略。")
+                chart.load_warnings.append("lane_changes.events：不是数组，已忽略。")
         elif lane_changes is not None:
-            chart.load_warnings.append("lane_changes 不是对象，已忽略。")
+            chart.load_warnings.append("<root>.lane_changes：不是对象，已忽略。")
 
         groups_raw = raw.get("speed_groups")
         if groups_raw is None:
             groups_raw = [SpeedGroup.default().to_dict()]
         if not isinstance(groups_raw, list):
-            chart.load_warnings.append("speed_groups 不是数组，已使用默认速度组。")
+            chart.load_warnings.append(
+                "<root>.speed_groups：不是数组，已使用默认速度组。"
+            )
             groups_raw = [SpeedGroup.default().to_dict()]
 
         groups = []
         for index, group_data in enumerate(groups_raw):
             if not isinstance(group_data, dict):
                 chart._unparsed_entries.setdefault("speed_groups", []).append(group_data)
-                chart.load_warnings.append(f"speed_groups[{index}] 不是对象，已跳过。")
+                chart.load_warnings.append(f"speed_groups[{index}]：不是对象，已跳过。")
                 continue
             try:
                 groups.append(SpeedGroup.from_dict(group_data))
             except Exception as exc:
                 chart._unparsed_entries.setdefault("speed_groups", []).append(group_data)
-                chart.load_warnings.append(f"speed_groups[{index}] 无法解析：{exc}")
+                chart.load_warnings.append(f"speed_groups[{index}]：无法解析：{exc}")
         chart.replace_speed_groups(groups or [SpeedGroup.default()])
         if not any(g.id == config.DEFAULT_GROUP_ID for g in chart.speed_groups):
             chart.speed_groups.insert(0, SpeedGroup.default())
@@ -611,12 +617,12 @@ class Chart:
             if section_raw is None:
                 section_raw = []
             if not isinstance(section_raw, list):
-                chart.load_warnings.append(f"{section} 不是数组，已跳过。")
+                chart.load_warnings.append(f"<root>.{section}：不是数组，已跳过。")
                 continue
             for index, note_data in enumerate(section_raw):
                 if not isinstance(note_data, dict):
                     chart._unparsed_entries.setdefault(section, []).append(note_data)
-                    chart.load_warnings.append(f"{section}[{index}] 不是对象，已跳过。")
+                    chart.load_warnings.append(f"{section}[{index}]：不是对象，已跳过。")
                     continue
                 try:
                     note = note_from_dict(note_data)
@@ -624,7 +630,7 @@ class Chart:
                 except Exception as exc:
                     chart._unparsed_entries.setdefault(section, []).append(note_data)
                     chart.load_warnings.append(
-                        f"{section}[{index}] 无法解析，已跳过：{exc}"
+                        f"{section}[{index}]：无法解析，已跳过：{exc}"
                     )
         chart._repair_groups()
         return chart
