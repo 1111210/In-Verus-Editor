@@ -77,6 +77,16 @@ def _list_item_key(item: Any) -> Optional[tuple]:
     return None
 
 
+def _can_preserve_by_position(generated: Any, raw: Any) -> bool:
+    """只有不含 id 的列表项才按位置承接附加字段。"""
+    return (
+        isinstance(generated, dict)
+        and isinstance(raw, dict)
+        and "id" not in generated
+        and "id" not in raw
+    )
+
+
 def _merge_preserved(generated: Any, raw: Any) -> Any:
     """把原始 JSON 中未识别的字段合回规范输出，不复活已删除的已知对象。"""
     if isinstance(generated, dict) and isinstance(raw, dict):
@@ -97,8 +107,13 @@ def _merge_preserved(generated: Any, raw: Any) -> Any:
         for index, item in enumerate(generated):
             key = _list_item_key(item)
             source = raw_by_key.get(key) if key is not None else None
-            if source is None and len(generated) == len(raw) and index < len(raw):
-                # 标识字段被编辑（例如 BPM 起始拍变化）时，结构数量不变仍按位置保留附加值。
+            if (
+                source is None
+                and len(generated) == len(raw)
+                and index < len(raw)
+                and _can_preserve_by_position(item, raw[index])
+            ):
+                # BPM 段等无 id 的列表项在标识字段变化后，可按位置保留附加值。
                 source = raw[index]
             merged.append(_merge_preserved(item, source))
         return merged
